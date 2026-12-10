@@ -3,7 +3,7 @@ services:
     build: .
     container_name: ubuntu-mcp-oneclick
     restart: unless-stopped
-    env_file: .env
+    env_file: ${MCP_ENV_FILE:-.env}
     ports:
       - "127.0.0.1:8000:8000"
     read_only: true
@@ -14,3 +14,10 @@ services:
     cap_drop:
       - ALL
     pids_limit: 128
+    mem_limit: 256m
+    cpus: 0.5
+    # Host web-server logs, read-only. gid 4 = 'adm' on Ubuntu (owner group of /var/log/nginx).
+    group_add:
+      - "4"
+    volumes:
+      - /var/log/nginx:/var/log/nginx:ro
