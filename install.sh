@@ -318,7 +318,12 @@ server {
 NGX
   ln -sfn "$SITE" "/etc/nginx/sites-enabled/$SERVICE"
   nginx -t
-  systemctl reload nginx
+  systemctl enable nginx >/dev/null 2>&1 || true
+  if systemctl is-active --quiet nginx; then
+    systemctl reload nginx
+  else
+    systemctl start nginx || die "Nginx could not start (is port 80 free?). See: journalctl -u nginx -n 50 --no-pager"
+  fi
   if [[ "$TLS" == yes ]]; then
     apt-get install -y -qq certbot python3-certbot-nginx >/dev/null
     certbot --nginx -d "$DOMAIN" --non-interactive --keep-until-expiring --agree-tos -m "$EMAIL" --redirect

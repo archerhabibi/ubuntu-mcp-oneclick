@@ -3,8 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -29,9 +33,9 @@ jobs:
       - run: docker build -t ubuntu-mcp-oneclick .
       - name: Smoke test container
         run: |
-          docker run -d --name t -e MCP_BEARER_TOKEN=$(openssl rand -hex 32) -e MCP_DOMAIN=localhost -p 8000:8000 ubuntu-mcp-oneclick
+          docker run -d --name smoke -e MCP_BEARER_TOKEN=$(openssl rand -hex 32) -e MCP_DOMAIN=localhost -p 8000:8000 ubuntu-mcp-oneclick
           for i in $(seq 1 20); do curl -fsS localhost:8000/healthz && exit 0; sleep 1; done
-          docker logs t; exit 1
+          docker logs smoke; exit 1
   install:
     needs: [test, shellcheck]
     strategy:
