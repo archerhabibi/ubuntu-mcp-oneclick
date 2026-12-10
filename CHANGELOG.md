@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1 — 2026-12-10
+
+- Fixed the service crash-looping after upgrading a v1 install: the old root-only `.env` in the app directory is now migrated (token kept) and moved to `/etc/ubuntu-mcp-oneclick.env.v1.bak`, and the unit no longer runs from a directory that can hold a `.env`.
+- The installer now prints the last service log lines when the health check fails.
+- CI simulates an upgrade over a v1 install.
+
 ## 2.0.0 — 2026-12-10
 
 - Fixed a startup crash in the server and a fresh native install failing on file permissions.

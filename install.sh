@@ -114,7 +114,7 @@ case "$ACTION" in
     fi
     rm -f "/etc/nginx/sites-enabled/$SERVICE" "/etc/nginx/sites-available/$SERVICE"
     nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
-    rm -rf "$APP_DIR" "/etc/systemd/system/$SERVICE.service" "$ENV_FILE"
+    rm -rf "$APP_DIR" "/etc/systemd/system/$SERVICE.service" "$ENV_FILE" "$ENV_FILE.v1.bak"
     systemctl daemon-reload
     log "Removed. TLS certificates, the 'mcp' user and system packages were left untouched."
     exit 0 ;;
@@ -192,6 +192,19 @@ chmod 644 "$APP_DIR/requirements.txt" "$APP_DIR/Dockerfile" "$APP_DIR/compose.ya
 mv -f "$APP_DIR/install.sh.new" "$APP_DIR/install.sh"
 [[ -z "$tmp" ]] || rm -rf "$tmp"
 
+# ---------- legacy v1 config ----------
+# v1 kept its settings in $APP_DIR/.env. The service user cannot read that file, and FastMCP also loads ./.env
+# from the working directory, so a leftover copy crash-loops the unit. Carry the token over once, then move it away.
+LEGACY_ENV="$APP_DIR/.env"
+if [[ -f "$LEGACY_ENV" ]]; then
+  if [[ ! -f "$ENV_FILE" ]] && grep -qE '^MCP_BEARER_TOKEN=.{32,}' "$LEGACY_ENV"; then
+    (umask 077; grep -E '^MCP_(BEARER_TOKEN|LOG_ROOTS|SERVICES)=' "$LEGACY_ENV" >"$ENV_FILE")
+    log "Kept the bearer token of your previous install"
+  fi
+  mv -f "$LEGACY_ENV" "$ENV_FILE.v1.bak"; chmod 600 "$ENV_FILE.v1.bak"
+  warn "Moved the old $LEGACY_ENV to $ENV_FILE.v1.bak (delete it when you no longer need it)."
+fi
+
 # ---------- config (never regenerate an existing token) ----------
 if [[ ! -f "$ENV_FILE" ]]; then
   # Subshell: the strict umask must not leak into the venv, unit or Nginx files below.
@@ -257,9 +270,9 @@ Wants=network-online.target
 Type=simple
 User=mcp
 Group=mcp
-WorkingDirectory=$APP_DIR
+WorkingDirectory=/
 EnvironmentFile=$ENV_FILE
-ExecStart=$APP_DIR/venv/bin/uvicorn app.server:app --host 127.0.0.1 --port $PORT --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=$APP_DIR/venv/bin/uvicorn app.server:app --app-dir $APP_DIR --host 127.0.0.1 --port $PORT --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=on-failure
 RestartSec=3
 # Hardening
@@ -332,7 +345,13 @@ fi
 
 # ---------- verify ----------
 log "Waiting for the service to become healthy"
-health_check || { warn "Health check failed. Logs: journalctl -u $SERVICE -n 100 --no-pager  |  docker logs $SERVICE"; exit 1; }
+health_check || {
+  warn "Health check failed. Last log lines:"
+  if [[ "$MODE" == docker ]]; then docker logs --tail 25 "$SERVICE" >&2 2>&1 || true
+  else journalctl -u "$SERVICE" -n 25 --no-pager >&2 2>&1 || true; fi
+  warn "Full logs: journalctl -u $SERVICE -n 100 --no-pager  |  docker logs $SERVICE"
+  exit 1
+}
 
 mcp_check || die "The service is up but the authenticated MCP check failed; see the service logs."
 

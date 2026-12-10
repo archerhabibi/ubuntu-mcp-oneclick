@@ -50,8 +50,19 @@ jobs:
         run: |
           nohup python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
           sleep 1
+      - name: Simulate a v1 install (root-only .env in the app directory)
+        run: |
+          openssl rand -hex 32 > /tmp/legacy_token
+          sudo install -d -m 0755 /opt/ubuntu-mcp-oneclick
+          echo "MCP_BEARER_TOKEN=$(cat /tmp/legacy_token)" | sudo tee /opt/ubuntu-mcp-oneclick/.env >/dev/null
+          sudo chmod 600 /opt/ubuntu-mcp-oneclick/.env
       - name: Fresh install
         run: sudo bash install.sh --${{ matrix.mode }} --domain mcp.example.test --no-tls
+      - name: v1 token is carried over and the old file is moved away
+        run: |
+          test "$(sudo bash install.sh --show-token)" = "$(cat /tmp/legacy_token)"
+          sudo test ! -e /opt/ubuntu-mcp-oneclick/.env
+          sudo test -f /etc/ubuntu-mcp-oneclick.env.v1.bak
       - name: Verify through Nginx
         run: |
           curl -fsS -H 'Host: mcp.example.test' http://127.0.0.1/healthz
@@ -79,6 +90,7 @@ jobs:
           sudo bash install.sh --status
           sudo bash install.sh --uninstall
           test ! -e /etc/ubuntu-mcp-oneclick.env
+          test ! -e /etc/ubuntu-mcp-oneclick.env.v1.bak
       - name: Diagnostics
         if: failure()
         run: |
