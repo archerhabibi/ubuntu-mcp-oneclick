@@ -1,8 +1,25 @@
+<p align="center"><img src="docs/banner.svg" alt="Ubuntu MCP OneClick" width="100%"></p>
+
+<p align="center">
+<a href="https://github.com/archerhabibi/ubuntu-mcp-oneclick/actions/workflows/ci.yml"><img src="https://github.com/archerhabibi/ubuntu-mcp-oneclick/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
+<img src="https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04-E95420" alt="Ubuntu 22.04 | 24.04">
+</p>
+
+<p align="center"><b>English</b> | <a href="README.fa.md">فارسی</a></p>
+
 # Ubuntu MCP OneClick
 
 One-command installer for a **read-only, token-protected MCP server** that lets an AI client inspect an Ubuntu host (CPU/RAM/disk, services, web logs) over HTTPS. Ubuntu 22.04 / 24.04, Docker Compose or native Python + systemd, optional Nginx + Let's Encrypt.
 
 ## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/archerhabibi/ubuntu-mcp-oneclick/main/install.sh \
+  | sudo bash -s -- --native --domain mcp.example.com --email you@example.com
+```
+
+Or clone and read the script first (recommended on production):
 
 ```bash
 git clone https://github.com/archerhabibi/ubuntu-mcp-oneclick.git
@@ -17,10 +34,20 @@ The bearer token is printed once at the end; get it again any time with `sudo ba
 |---|---|
 | `--docker` / `--native` | Runtime. Native can see host journal/services; Docker is more isolated |
 | `--domain`, `--email` | Domain for Nginx/TLS, email for Let's Encrypt |
+| `--port` | Local port. Default 8000; the next free one is picked if busy |
 | `--no-tls` | Nginx on port 80 only (TLS handled elsewhere) |
-| `--no-nginx` | Leave Nginx alone; app listens on `127.0.0.1:8000` |
+| `--no-nginx` | Leave Nginx alone; app listens on localhost only (for your own proxy or a Cloudflare Tunnel) |
 
 Prerequisites: DNS A record → this server, ports 80/443 open. The installer warns if DNS looks wrong.
+
+## How it works
+
+```mermaid
+flowchart LR
+  C[AI client] -- HTTPS + bearer token --> N[Nginx or your proxy]
+  N --> A[MCP server on 127.0.0.1]
+  A -- read only --> H[(metrics, journal, web logs)]
+```
 
 ## Maintenance
 
@@ -31,7 +58,7 @@ sudo bash install.sh --rotate-token    # new token, restart
 sudo bash install.sh --uninstall       # keeps certs, packages, 'mcp' user
 ```
 
-The installer is idempotent: re-running never regenerates an existing token.
+Run these from `/opt/ubuntu-mcp-oneclick`. Re-running the installer is safe: the token is kept, and new flags (domain, mode, port) are applied.
 
 ## Tools (all read-only, all bounded)
 
@@ -58,7 +85,9 @@ Some hosted clients only accept OAuth 2.1 and cannot send a static bearer token;
 
 ## Security model
 
-- Bearer token (256-bit) compared in constant time; repeated failures per client IP are throttled (429).
+- Bearer token (256-bit) compared in constant time; repeated failures per client IP are throttled (429); the valid token is never locked out.
+- Log lines are untrusted input: they can contain text aimed at the AI, or secrets in URLs. Narrow `MCP_LOG_ROOTS` if that matters.
+- `webserver_config_test` runs unprivileged; check `syntax_ok`. It cannot validate configs that need root-only TLS keys.
 - DNS-rebinding protection: only your domain is accepted as `Host`/`Origin`.
 - Nginx adds rate limiting and a body-size cap; the app binds to localhost only.
 - Native: dedicated `mcp` user, root-owned code, `ProtectSystem=strict`, empty capability set, syscall filter, memory/task limits. It joins `adm` and `systemd-journal` for read-only log access.
@@ -73,4 +102,8 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-CI runs tests, ShellCheck and a Docker build + smoke test on every push/PR.
+CI runs unit tests, ShellCheck, and a full install → re-run → rotate → uninstall cycle on Ubuntu 22.04 and 24.04, in both modes.
+
+## License
+
+[MIT](LICENSE)

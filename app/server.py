@@ -97,6 +97,11 @@ def top_processes(limit: int = 10, sort_by: str = "memory") -> list[dict]:
     if sort_by not in ("memory", "cpu"):
         raise ValueError("sort_by must be 'memory' or 'cpu'")
     n = max(1, min(int(limit), 50))
+    if sort_by == "cpu":
+        # The first cpu_percent() reading of a process is always 0.0: prime, wait, then read.
+        for p in psutil.process_iter(["cpu_percent"]):
+            pass
+        time.sleep(0.5)
     procs = list(psutil.process_iter(["pid", "name", "username", "memory_percent", "cpu_percent"]))
     key = "memory_percent" if sort_by == "memory" else "cpu_percent"
     procs.sort(key=lambda p: p.info.get(key) or 0, reverse=True)
@@ -175,7 +180,11 @@ def webserver_config_test(server: str = "nginx") -> dict:
     commands = {"nginx": ["nginx", "-t"], "apache": ["apache2ctl", "configtest"]}
     if server not in commands:
         raise ValueError("server must be nginx or apache")
-    return run_readonly(commands[server])
+    result = run_readonly(commands[server])
+    # Unprivileged runs can exit non-zero on the pid/log files even when the syntax itself is fine.
+    output = result.get("stdout", "") + result.get("stderr", "")
+    result["syntax_ok"] = "syntax is ok" in output or "Syntax OK" in output
+    return result
 
 
 @mcp.custom_route("/healthz", methods=["GET"])
@@ -187,7 +196,7 @@ class BearerGate:
     """Pure-ASGI auth. Deny-by-default; only /healthz is public. Throttles repeated failures per client."""
 
     PUBLIC = {"/healthz"}
-    MAX_FAILS, WINDOW = 20, 60.0
+    MAX_FAILS, WINDOW, MAX_CLIENTS = 20, 60.0, 4096
 
     def __init__(self, app, token: str):
         self.app, self.token = app, token.encode()
@@ -200,19 +209,22 @@ class BearerGate:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("path") in self.PUBLIC:
             return await self.app(scope, receive, send)
+        supplied = dict(scope.get("headers", [])).get(b"authorization", b"")
+        if self.token and hmac.compare_digest(supplied, b"Bearer " + self.token):
+            # A valid token is never throttled, so a stranger behind the same proxy cannot lock you out.
+            return await self.app(scope, receive, send)
         who, now = self._client(scope), time.monotonic()
+        if len(self.fails) >= self.MAX_CLIENTS:
+            self.fails.clear()
         q = self.fails[who]
         while q and now - q[0] > self.WINDOW:
             q.popleft()
         if len(q) >= self.MAX_FAILS:
             resp = JSONResponse({"error": "Too many failed attempts"}, status_code=429, headers={"Retry-After": "60"})
-            return await resp(scope, receive, send)
-        supplied = dict(scope.get("headers", [])).get(b"authorization", b"")
-        if not self.token or not hmac.compare_digest(supplied, b"Bearer " + self.token):
+        else:
             q.append(now)
             resp = JSONResponse({"error": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
-            return await resp(scope, receive, send)
-        return await self.app(scope, receive, send)
+        return await resp(scope, receive, send)
 
 
 def build_app(token: str | None = None):

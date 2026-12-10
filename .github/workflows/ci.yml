@@ -32,3 +32,51 @@ jobs:
           docker run -d --name t -e MCP_BEARER_TOKEN=$(openssl rand -hex 32) -e MCP_DOMAIN=localhost -p 8000:8000 ubuntu-mcp-oneclick
           for i in $(seq 1 20); do curl -fsS localhost:8000/healthz && exit 0; sleep 1; done
           docker logs t; exit 1
+  install:
+    needs: [test, shellcheck]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        mode: [native, docker]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Occupy port 8000 to exercise automatic port selection
+        run: |
+          nohup python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+      - name: Fresh install
+        run: sudo bash install.sh --${{ matrix.mode }} --domain mcp.example.test --no-tls
+      - name: Verify through Nginx
+        run: |
+          curl -fsS -H 'Host: mcp.example.test' http://127.0.0.1/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: mcp.example.test' -X POST http://127.0.0.1/mcp)" = 401
+          TOKEN=$(sudo bash install.sh --show-token)
+          for tool in system_status service_status list_log_files network_listeners; do
+            curl -fsS -H 'Host: mcp.example.test' -H "Authorization: Bearer $TOKEN" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{}}}" \
+              http://127.0.0.1/mcp | tee /dev/stderr | grep -q '"isError":false'
+          done
+      - name: Re-run keeps the token and applies a new domain
+        run: |
+          before=$(sudo bash install.sh --show-token)
+          sudo bash install.sh --domain other.example.test
+          test "$before" = "$(sudo bash install.sh --show-token)"
+          sudo bash install.sh --status
+      - name: Update, rotate, uninstall
+        run: |
+          sudo bash /opt/ubuntu-mcp-oneclick/install.sh --status
+          sudo bash install.sh --update
+          before=$(sudo bash install.sh --show-token)
+          sudo bash install.sh --rotate-token >/dev/null
+          test "$before" != "$(sudo bash install.sh --show-token)"
+          sudo bash install.sh --status
+          sudo bash install.sh --uninstall
+          test ! -e /etc/ubuntu-mcp-oneclick.env
+      - name: Diagnostics
+        if: failure()
+        run: |
+          sudo journalctl -u ubuntu-mcp-oneclick -n 80 --no-pager || true
+          docker logs ubuntu-mcp-oneclick || true

@@ -64,7 +64,7 @@ def test_failed_auth_is_throttled():
     codes = [c.post("/mcp").status_code for _ in range(25)]
     assert codes[0] == 401 and 429 in codes
     good = c.post("/mcp", headers={"Authorization": "Bearer " + "t" * 64})
-    assert good.status_code == 429  # still throttled inside the window
+    assert good.status_code == 200  # the real owner is never locked out
 
 
 def test_log_path_confined(tmp_path, monkeypatch):
@@ -88,3 +88,13 @@ def test_service_allowlist():
         server.service_logs("sshd")
     with pytest.raises(ValueError):
         server.webserver_config_test("bash")
+
+
+def test_top_processes_by_cpu_is_primed():
+    rows = server.top_processes(limit=5, sort_by="cpu")
+    assert 1 <= len(rows) <= 5
+
+
+def test_config_test_reports_syntax(monkeypatch):
+    monkeypatch.setattr(server, "run_readonly", lambda argv: {"exit_code": 1, "stdout": "", "stderr": "syntax is ok"})
+    assert server.webserver_config_test("nginx")["syntax_ok"] is True

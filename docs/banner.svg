@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-label="Ubuntu MCP OneClick: a read-only window into your server">
+<rect width="1200" height="360" rx="20" fill="#2b1024"/>
+<g font-family="'Segoe UI',Ubuntu,Helvetica,Arial,sans-serif">
+<text x="64" y="112" font-size="54" font-weight="700" fill="#fff6ef">Ubuntu MCP OneClick</text>
+<text x="64" y="156" font-size="24" fill="#d9bfd0">A read-only window into your server, for AI clients</text>
+<g fill="none" stroke="#8c6280" stroke-width="2"><rect x="64" y="214" width="250" height="96" rx="12"/><rect x="886" y="214" width="250" height="96" rx="12"/></g>
+<g font-size="24" fill="#fff6ef" text-anchor="middle"><text x="189" y="270">AI client</text><text x="1011" y="270">Ubuntu host</text></g>
+<path d="M886 262H342" stroke="#f08a3c" stroke-width="5"/><path d="M318 262l30-15v30z" fill="#f08a3c"/>
+<rect x="465" y="232" width="270" height="60" rx="30" fill="#f08a3c"/>
+<text x="600" y="270" font-size="23" font-weight="700" fill="#2b1024" text-anchor="middle">token + read-only</text>
+</g></svg>

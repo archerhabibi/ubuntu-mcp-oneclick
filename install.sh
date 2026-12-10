@@ -6,8 +6,9 @@ APP_DIR="/opt/ubuntu-mcp-oneclick"
 SERVICE="ubuntu-mcp-oneclick"
 ENV_FILE="/etc/${SERVICE}.env"
 REPO_URL="https://github.com/archerhabibi/ubuntu-mcp-oneclick.git"
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE=""; DOMAIN=""; EMAIL=""; NGINX="yes"; TLS="yes"; ACTION="install"
+# BASH_SOURCE is empty when the script is piped (curl ... | sudo bash).
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-/dev/null}")" 2>/dev/null && pwd || true)"
+MODE=""; DOMAIN=""; EMAIL=""; PORT=""; NGINX=""; TLS=""; ACTION="install"
 
 usage() {
   cat <<'USAGE'
@@ -21,11 +22,13 @@ Maintain:
   sudo bash install.sh --status          Service + health summary
   sudo bash install.sh --uninstall       Remove app, service and Nginx site (certs/packages kept)
 Options:
+  --port N     Local port (default 8000; next free port is picked if busy)
   --no-tls     Nginx on port 80 only (when TLS is terminated elsewhere)
   --no-nginx   Do not touch Nginx at all (app stays on 127.0.0.1:8000)
 USAGE
 }
 
+banner() { printf '\n\033[1;38;5;208m  Ubuntu MCP OneClick\033[0m\n  \033[2mA read-only window into your server\033[0m\n\n'; }
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m  %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mxx\033[0m  %s\n' "$*" >&2; exit 1; }
@@ -37,6 +40,7 @@ while (($#)); do
     --native) MODE=native; shift ;;
     --domain) DOMAIN="${2:?Missing domain}"; shift 2 ;;
     --email)  EMAIL="${2:?Missing email}"; shift 2 ;;
+    --port)   PORT="${2:?Missing port}"; shift 2 ;;
     --no-nginx) NGINX=no; shift ;;
     --no-tls) TLS=no; shift ;;
     --update) ACTION=update; shift ;;
@@ -54,9 +58,27 @@ env_get() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2- || 
 detect_mode() { [[ -n "$MODE" ]] || MODE="$(env_get MCP_MODE)"; [[ "$MODE" == docker || "$MODE" == native ]] || die "Cannot detect install mode; pass --docker or --native"; }
 new_token() { openssl rand -hex 32; }
 
+# Upsert KEY=VALUE in the env file; other lines (token, custom settings) are untouched.
+env_set() {
+  if grep -qE "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; else printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; fi
+}
+app_port() { local p; p="$(env_get MCP_PORT)"; echo "${p:-8000}"; }
+port_busy() { [[ -n "$(ss -Hltn "sport = :$1" 2>/dev/null)" ]]; }
+compose() { (cd "$APP_DIR" && MCP_ENV_FILE="$ENV_FILE" MCP_PORT="$(app_port)" docker compose "$@"); }
+ask() { local reply; read -rp "$1" reply </dev/tty || die "No terminal for questions; pass flags instead (see --help)"; echo "$reply"; }
+
+# Authenticated MCP round trip: proves token, Host allowlist and protocol all work.
+mcp_check() {
+  curl -fsS --max-time 10 "http://127.0.0.1:$(app_port)/mcp" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(env_get MCP_BEARER_TOKEN)") \
+    -H "Host: $(env_get MCP_DOMAIN)" -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q system_status
+}
+
 health_check() {
   for _ in $(seq 1 30); do
-    if curl -fsS --max-time 3 http://127.0.0.1:8000/healthz >/dev/null 2>&1; then return 0; fi
+    if curl -fsS --max-time 3 "http://127.0.0.1:$(app_port)/healthz" >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   return 1
@@ -64,7 +86,7 @@ health_check() {
 
 restart_app() {
   if [[ "$MODE" == docker ]]; then
-    (cd "$APP_DIR" && MCP_ENV_FILE="$ENV_FILE" docker compose up -d --build --force-recreate)
+    compose up -d --build --force-recreate
   else
     systemctl restart "$SERVICE"
   fi
@@ -75,9 +97,10 @@ case "$ACTION" in
   show)   [[ -f "$ENV_FILE" ]] || die "Not installed"; env_get MCP_BEARER_TOKEN; exit 0 ;;
   status)
     [[ -f "$ENV_FILE" ]] || die "Not installed"
-    echo "mode:   $(env_get MCP_MODE)"; echo "domain: $(env_get MCP_DOMAIN)"
+    echo "mode:   $(env_get MCP_MODE)"; echo "domain: $(env_get MCP_DOMAIN)"; echo "port:   $(app_port)"
     systemctl is-active "$SERVICE" 2>/dev/null | sed 's/^/unit:   /' || true
     if health_check; then echo "health: OK"; else echo "health: FAILING"; exit 1; fi
+    if mcp_check; then echo "mcp:    OK"; else echo "mcp:    FAILING"; exit 1; fi
     exit 0 ;;
   rotate)
     [[ -f "$ENV_FILE" ]] || die "Not installed"; detect_mode
@@ -87,7 +110,7 @@ case "$ACTION" in
   uninstall)
     systemctl disable --now "$SERVICE" 2>/dev/null || true
     if command -v docker >/dev/null 2>&1 && [[ -f "$APP_DIR/compose.yaml" ]]; then
-      (cd "$APP_DIR" && MCP_ENV_FILE="$ENV_FILE" docker compose down --remove-orphans --rmi local) || true
+      compose down --remove-orphans --rmi local || true
     fi
     rm -f "/etc/nginx/sites-enabled/$SERVICE" "/etc/nginx/sites-available/$SERVICE"
     nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
@@ -98,27 +121,48 @@ case "$ACTION" in
 esac
 
 # ---------- preflight ----------
+banner
+# shellcheck disable=SC1091
 . /etc/os-release 2>/dev/null || true
 [[ "${ID:-}" == ubuntu ]] || warn "Tested on Ubuntu 22.04/24.04; detected '${ID:-unknown}'."
 
-if [[ "$ACTION" == update ]]; then
-  [[ -f "$ENV_FILE" ]] || die "Not installed; run a normal install first"
-  detect_mode; DOMAIN="$(env_get MCP_DOMAIN)"
+[[ "$ACTION" != update || -f "$ENV_FILE" ]] || die "Not installed; run a normal install first"
+OLD_MODE="$(env_get MCP_MODE)"; OLD_PORT="$(env_get MCP_PORT)"
+# Flags win; otherwise keep what the existing install already uses.
+MODE="${MODE:-$OLD_MODE}"
+DOMAIN="${DOMAIN:-$(env_get MCP_DOMAIN)}"
+NGINX="${NGINX:-$(env_get MCP_NGINX)}"; NGINX="${NGINX:-yes}"
+TLS="${TLS:-$(env_get MCP_TLS)}"; TLS="${TLS:-yes}"
+
+[[ -n "$MODE" ]] || MODE="$(ask 'Install mode [docker/native]: ')"
+[[ "$MODE" == docker || "$MODE" == native ]] || die "Mode must be docker or native"
+[[ -n "$DOMAIN" ]] || DOMAIN="$(ask 'Domain (e.g. mcp.example.com): ')"
+[[ "$DOMAIN" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]] || die "Invalid domain"
+if [[ "$ACTION" == install && "$NGINX" == yes && "$TLS" == yes && -z "$EMAIL" ]]; then
+  EMAIL="$(ask "Let's Encrypt email: ")"
+  [[ "$EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "A valid email is required for TLS"
+fi
+
+# Fail early instead of fighting another web server for port 80.
+if [[ "$NGINX" == yes ]] && port_busy 80 && ! ss -Hltnp "sport = :80" | grep -q nginx; then
+  die "Port 80 is used by another program. Re-run with --no-nginx and point your own proxy at the app."
+fi
+
+if [[ -n "$PORT" ]]; then
+  [[ "$PORT" =~ ^[0-9]+$ ]] && ((PORT >= 1024 && PORT <= 65535)) || die "--port must be 1024-65535"
+  if [[ "$PORT" != "$OLD_PORT" ]] && port_busy "$PORT"; then die "Port $PORT is already in use"; fi
+elif [[ -n "$OLD_PORT" ]]; then
+  PORT="$OLD_PORT"
 else
-  [[ -n "$MODE" ]] || read -rp "Install mode [docker/native]: " MODE
-  [[ "$MODE" == docker || "$MODE" == native ]] || die "Mode must be docker or native"
-  [[ -n "$DOMAIN" ]] || read -rp "Domain (e.g. mcp.example.com): " DOMAIN
-  [[ "$DOMAIN" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]] || die "Invalid domain"
-  if [[ "$NGINX" == yes && "$TLS" == yes ]]; then
-    [[ -n "$EMAIL" ]] || read -rp "Let's Encrypt email: " EMAIL
-    [[ "$EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "A valid email is required for TLS"
-  fi
+  PORT=8000
+  while port_busy "$PORT"; do PORT=$((PORT + 1)); ((PORT < 8100)) || die "No free port in 8000-8099; pass --port"; done
+  [[ "$PORT" == 8000 ]] || warn "Port 8000 is busy; using $PORT."
 fi
 
 export DEBIAN_FRONTEND=noninteractive
 log "Installing base packages"
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git openssl dnsutils >/dev/null
+apt-get install -y -qq ca-certificates curl git openssl dnsutils iproute2 >/dev/null
 [[ "$NGINX" == yes ]] && apt-get install -y -qq nginx >/dev/null
 
 if [[ "$ACTION" == install && "$NGINX" == yes && "$TLS" == yes ]]; then
@@ -143,22 +187,32 @@ install -m 0755 "$SRC/install.sh" "$APP_DIR/install.sh.new"
 rm -rf "$APP_DIR/app.new"; cp -a "$SRC/app" "$APP_DIR/app.new"
 cp -a "$SRC/requirements.txt" "$SRC/Dockerfile" "$SRC/compose.yaml" "$APP_DIR/"
 rm -rf "$APP_DIR/app"; mv "$APP_DIR/app.new" "$APP_DIR/app"
+chmod -R u=rwX,go=rX "$APP_DIR/app"
+chmod 644 "$APP_DIR/requirements.txt" "$APP_DIR/Dockerfile" "$APP_DIR/compose.yaml"
 mv -f "$APP_DIR/install.sh.new" "$APP_DIR/install.sh"
 [[ -z "$tmp" ]] || rm -rf "$tmp"
 
 # ---------- config (never regenerate an existing token) ----------
 if [[ ! -f "$ENV_FILE" ]]; then
-  umask 077
-  cat >"$ENV_FILE" <<ENVEOF
-MCP_MODE=$MODE
+  # Subshell: the strict umask must not leak into the venv, unit or Nginx files below.
+  (umask 077; cat >"$ENV_FILE" <<ENVEOF
 MCP_BEARER_TOKEN=$(new_token)
-MCP_DOMAIN=$DOMAIN
 MCP_LOG_ROOTS=/var/log/nginx,/var/log/apache2
 MCP_SERVICES=nginx,apache2,mysql,mariadb,postgresql,redis-server
 ENVEOF
+  )
   FRESH=yes
 fi
 chmod 600 "$ENV_FILE"; chown root:root "$ENV_FILE"
+
+# Switching runtime: stop the old one first so it releases the port.
+if [[ -n "$OLD_MODE" && "$OLD_MODE" != "$MODE" ]]; then
+  log "Switching from $OLD_MODE to $MODE"
+  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+  [[ "$OLD_MODE" != docker ]] || compose down --remove-orphans || true
+fi
+env_set MCP_MODE "$MODE"; env_set MCP_DOMAIN "$DOMAIN"; env_set MCP_PORT "$PORT"
+env_set MCP_NGINX "$NGINX"; env_set MCP_TLS "$TLS"
 
 # ---------- runtime ----------
 if [[ "$MODE" == docker ]]; then
@@ -167,7 +221,7 @@ if [[ "$MODE" == docker ]]; then
     apt-get install -y -qq docker.io docker-compose-v2 >/dev/null
     systemctl enable --now docker
   fi
-  (cd "$APP_DIR" && MCP_ENV_FILE="$ENV_FILE" docker compose up -d --build)
+  compose up -d --build
   cat >"/etc/systemd/system/$SERVICE.service" <<UNIT
 [Unit]
 Description=Ubuntu MCP OneClick (Docker Compose)
@@ -178,6 +232,7 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$APP_DIR
 Environment=MCP_ENV_FILE=$ENV_FILE
+Environment=MCP_PORT=$PORT
 ExecStart=/usr/bin/docker compose up -d
 ExecStop=/usr/bin/docker compose down
 [Install]
@@ -204,7 +259,7 @@ User=mcp
 Group=mcp
 WorkingDirectory=$APP_DIR
 EnvironmentFile=$ENV_FILE
-ExecStart=$APP_DIR/venv/bin/uvicorn app.server:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=$APP_DIR/venv/bin/uvicorn app.server:app --host 127.0.0.1 --port $PORT --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=on-failure
 RestartSec=3
 # Hardening
@@ -249,11 +304,11 @@ server {
     location / {
         limit_req zone=mcp_rl burst=40 nodelay;
         client_max_body_size 5m;
-        proxy_pass http://127.0.0.1:8000;
+        proxy_pass http://127.0.0.1:$PORT;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Connection "";
         proxy_buffering off;
@@ -266,7 +321,7 @@ NGX
   systemctl reload nginx
   if [[ "$TLS" == yes ]]; then
     apt-get install -y -qq certbot python3-certbot-nginx >/dev/null
-    certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
+    certbot --nginx -d "$DOMAIN" --non-interactive --keep-until-expiring --agree-tos -m "$EMAIL" --redirect
   fi
 fi
 
@@ -274,15 +329,18 @@ fi
 log "Waiting for the service to become healthy"
 health_check || { warn "Health check failed. Logs: journalctl -u $SERVICE -n 100 --no-pager  |  docker logs $SERVICE"; exit 1; }
 
+mcp_check || die "The service is up but the authenticated MCP check failed; see the service logs."
+
 scheme=https; [[ "$NGINX" == yes && "$TLS" == yes ]] || scheme=http
 echo
 log "Done."
 echo "  MCP URL : $scheme://$DOMAIN/mcp"
 echo "  Health  : $scheme://$DOMAIN/healthz"
+echo "  Local   : 127.0.0.1:$PORT"
 if [[ "${FRESH:-no}" == yes ]]; then
   echo "  Token   : $(env_get MCP_BEARER_TOKEN)"
-  echo "            (shown once here; retrieve later with: sudo bash install.sh --show-token)"
+  echo "            (shown once here; retrieve later with: sudo bash $APP_DIR/install.sh --show-token)"
 fi
-echo "  Manage  : sudo bash install.sh --status | --update | --rotate-token | --uninstall"
+echo "  Manage  : sudo bash $APP_DIR/install.sh --status | --update | --rotate-token | --uninstall"
 [[ "$scheme" == http && "$NGINX" == yes ]] && warn "Serving plain HTTP: the bearer token is sent unencrypted. Use TLS in production."
 exit 0
