@@ -22,7 +22,7 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 
 def _csv(name: str, default: str) -> list[str]:
