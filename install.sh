@@ -59,7 +59,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y ca-certificates curl git nginx
+apt-get install -y ca-certificates curl git nginx openssl
 mkdir -p "$APP_DIR"
 if [[ -d .git ]]; then
   cp -a . "$APP_DIR/"
